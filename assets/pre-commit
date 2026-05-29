@@ -1,0 +1,70 @@
+#!/usr/bin/python3
+"""Secret-scan pre-commit hook(给共享记忆 vault 用,也适用任何 repo)。
+
+策略:密钥/密码可以留在本地(被 gitignore 的 secrets/ 等),但绝不进 git。
+只扫「即将提交(staged)」的新增行;已 gitignore 的文件不会出现在 staged diff,
+所以本地 secrets 不会误伤。命中高危密钥模式 → 阻止 commit。
+误报需提交:git commit --no-verify
+
+安装:
+  mkdir -p <repo>/.githooks && cp pre-commit <repo>/.githooks/pre-commit
+  chmod +x <repo>/.githooks/pre-commit
+  git -C <repo> config core.hooksPath .githooks
+"""
+import re
+import subprocess
+import sys
+
+PATTERNS = [
+    ("OpenAI-style key", re.compile(r"sk-[A-Za-z0-9]{20,}")),
+    ("GitHub token", re.compile(r"gh[posru]_[A-Za-z0-9]{30,}")),
+    ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("JWT", re.compile(r"eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]+")),
+    ("DB connection string with password",
+     re.compile(r"(?:postgres(?:ql)?|mysql|mongodb|redis|amqp)://[^\s:@/]+:[^\s:@/]+@")),
+    ("Password assignment",
+     re.compile(r"(?:密码|password|passwd|pwd)\s*[:：=]\s*`?[^\s`#]{6,}", re.IGNORECASE)),
+]
+
+# 钩子自身含模式字符串,跳过以免自拦
+SKIP_PREFIXES = (".githooks/",)
+
+
+def staged_added_lines():
+    out = subprocess.run(
+        ["git", "diff", "--cached", "--unified=0", "--no-color"],
+        capture_output=True, text=True,
+    ).stdout
+    cur = None
+    for line in out.splitlines():
+        if line.startswith("+++ b/"):
+            cur = line[6:]
+        elif line.startswith("+") and not line.startswith("+++") and cur:
+            if any(cur.startswith(p) for p in SKIP_PREFIXES):
+                continue
+            yield cur, line[1:]
+
+
+def main():
+    seen, hits = set(), []
+    for fname, content in staged_added_lines():
+        for label, pat in PATTERNS:
+            if pat.search(content) and (fname, label) not in seen:
+                seen.add((fname, label))
+                snip = content.strip()
+                hits.append((fname, label, snip[:77] + "..." if len(snip) > 80 else snip))
+
+    if hits:
+        e = sys.stderr.write
+        e("\n\U0001f6d1 pre-commit 拦截:检测到疑似密钥即将进 git。\n")
+        e("   密钥可以留在本地(secrets/ 等),但不能 push。把文件加进 .gitignore 或移到 secrets/。\n\n")
+        for fname, label, snip in hits:
+            e(f"   • [{label}] {fname}\n       {snip}\n")
+        e("\n   确认误报、确需提交:git commit --no-verify\n\n")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
